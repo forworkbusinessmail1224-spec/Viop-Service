@@ -29,13 +29,13 @@ if IS_HEROKU:
     
 else:
     # Local development Configuration
-    BOT_TOKEN = 'YOUR_BOT_TOKEN_HERE'
-    ADMIN_CHAT_ID = 'YOUR_ADMIN_CHAT_ID_HERE'
-    GROUP_CHAT_ID = 'YOUR_GROUP_CHAT_ID_HERE'
+    BOT_TOKEN = '9023797890:AAFJ5DHBOsSAu3nD1RaSH5Z92SmgHamxvvg'
+    ADMIN_CHAT_ID = '6995426618'
+    GROUP_CHAT_ID = '-1006052226861'
     
     # Orange Carrier Login Credentials
-    ORANGE_EMAIL = 'your_email@orangecarrier.com'
-    ORANGE_PASSWORD = 'your_password_here'
+    ORANGE_EMAIL = 'mhnoyon1224@gmail.com'
+    ORANGE_PASSWORD = 'MgiCdi69'
     
     # URLs
     LOGIN_URL = 'https://www.orangecarrier.com/login'
