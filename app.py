@@ -10,11 +10,11 @@ from pyppeteer import launch
 from telegram import Bot
 
 # ===================== CONFIG =====================
-IVASMS_EMAIL = os.getenv("IVASMS_EMAIL")
-IVASMS_PASSWORD = os.getenv("IVASMS_PASSWORD")
+IVASMS_EMAIL = os.getenv("walletfor56@gmail.com")
+IVASMS_PASSWORD = os.getenv("BudarBal69")
 
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_IDS = json.loads(os.getenv("TELEGRAM_CHAT_IDS", "[]"))
+TELEGRAM_BOT_TOKEN = os.getenv("9023797890:AAFJ5DHBOsSAu3nD1RaSH5Z92SmgHamxvvg")
+TELEGRAM_CHAT_IDS = json.loads(os.getenv("6995426618", "[]"))
 
 LOGIN_URL = "https://www.ivasms.com/login"
 BASE_URL = "https://www.ivasms.com"
