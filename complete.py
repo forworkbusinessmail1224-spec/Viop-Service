@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -8,20 +9,21 @@ from pathlib import Path
 from typing import Any, Dict, List, Set
 
 import requests
+from bs4 import BeautifulSoup
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s [%(levelname)s] %(message)s",
     stream=sys.stdout,
 )
-logger = logging.getLogger("cdr_monitor")
+logger = logging.getLogger("orange_session_bot")
 
 RUNNING = True
 
 
 def _handle_stop(signum: int, _frame: Any) -> None:
     global RUNNING
-    logger.info("Received signal %s, shutting down gracefully...", signum)
+    logger.info("Received signal %s, stopping...", signum)
     RUNNING = False
 
 
@@ -29,143 +31,200 @@ signal.signal(signal.SIGTERM, _handle_stop)
 signal.signal(signal.SIGINT, _handle_stop)
 
 
-def get_env(name: str, default: str | None = None, required: bool = False) -> str:
-    value = os.environ.get(name, default)
-    if required and (value is None or not value.strip()):
-        raise RuntimeError(f"Missing required environment variable: {name}")
-    return (value or "").strip()
+def env(name: str, default: str = "", required: bool = False) -> str:
+    val = os.environ.get(name, default).strip()
+    if required and not val:
+        raise RuntimeError(f"Missing required env var: {name}")
+    return val
 
 
-def load_seen_ids(state_path: Path) -> Set[str]:
-    if not state_path.exists():
+def load_seen(path: Path) -> Set[str]:
+    if not path.exists():
         return set()
     try:
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-        if isinstance(data, list):
-            return {str(x) for x in data}
-    except Exception as exc:
-        logger.warning("Could not read state file %s: %s", state_path, exc)
-    return set()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return {str(x) for x in data} if isinstance(data, list) else set()
+    except Exception:
+        return set()
 
 
-def save_seen_ids(state_path: Path, seen_ids: Set[str], max_items: int = 5000) -> None:
+def save_seen(path: Path, seen: Set[str], limit: int = 5000) -> None:
     try:
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        trimmed = list(seen_ids)[-max_items:]
-        state_path.write_text(json.dumps(trimmed), encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(list(seen)[-limit:]), encoding="utf-8")
     except Exception as exc:
-        logger.warning("Could not write state file %s: %s", state_path, exc)
+        logger.warning("Failed to save state: %s", exc)
 
 
-def fetch_records(session: requests.Session, url: str, api_key: str, timeout: int) -> List[Dict[str, Any]]:
-    headers = {"Accept": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+def login_panel(
+    session: requests.Session,
+    login_url: str,
+    email: str,
+    password: str,
+    email_field: str,
+    password_field: str,
+    csrf_field: str,
+    timeout: int,
+) -> None:
+    payload: Dict[str, str] = {
+        email_field: email,
+        password_field: password,
+    }
 
-    resp = session.get(url, headers=headers, timeout=timeout)
+    # লগইন পেজে hidden CSRF/token থাকলে তুলে নেওয়া
+    get_resp = session.get(login_url, timeout=timeout)
+    get_resp.raise_for_status()
+    if csrf_field:
+        soup = BeautifulSoup(get_resp.text, "html.parser")
+        token_input = soup.find("input", {"name": csrf_field})
+        if token_input and token_input.get("value"):
+            payload[csrf_field] = str(token_input["value"])
+
+    post_resp = session.post(login_url, data=payload, timeout=timeout, allow_redirects=True)
+    post_resp.raise_for_status()
+
+
+def fetch_cdr_rows(
+    session: requests.Session,
+    cdr_url: str,
+    table_selector: str,
+    timeout: int,
+) -> List[List[str]]:
+    resp = session.get(cdr_url, timeout=timeout)
     resp.raise_for_status()
-    payload = resp.json()
 
-    if isinstance(payload, list):
-        return [r for r in payload if isinstance(r, dict)]
-    if isinstance(payload, dict):
-        for key in ("data", "records", "cdr", "results"):
-            if isinstance(payload.get(key), list):
-                return [r for r in payload[key] if isinstance(r, dict)]
-    return []
+    soup = BeautifulSoup(resp.text, "html.parser")
+    table = soup.select_one(table_selector) if table_selector else soup.find("table")
+    if not table:
+        return []
+
+    rows: List[List[str]] = []
+    for tr in table.find_all("tr"):
+        cells = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+        if cells:
+            rows.append(cells)
+    return rows
 
 
-def format_message(record: Dict[str, Any], account_label: str) -> str:
-    cdr_id = record.get("id") or record.get("uuid") or "N/A"
-    cli = record.get("cli") or record.get("from") or record.get("caller") or "N/A"
-    dest = record.get("to") or record.get("destination") or record.get("callee") or "N/A"
-    duration = record.get("duration", "0s")
-    call_type = record.get("type") or record.get("status") or "Voice"
-    timestamp = record.get("time") or record.get("timestamp") or record.get("start_time") or "N/A"
+def format_row(cells: List[str], account_label: str) -> str:
+    # প্যানেলের কলাম অনুযায়ী ইনডেক্স বদলে নেবেন
+    col_0 = cells[0] if len(cells) > 0 else "N/A"
+    col_1 = cells[1] if len(cells) > 1 else "N/A"
+    col_2 = cells[2] if len(cells) > 2 else "N/A"
+    col_3 = cells[3] if len(cells) > 3 else "N/A"
+    col_4 = cells[4] if len(cells) > 4 else "N/A"
 
-    lines = [
-        "📞 <b>New CDR Alert</b>",
-        f"• <b>Account:</b> {account_label}",
-        f"• <b>ID:</b> <code>{cdr_id}</code>",
-        f"• <b>CLI:</b> <code>{cli}</code>",
-        f"• <b>To:</b> <code>{dest}</code>",
-        f"• <b>Type:</b> {call_type}",
-        f"• <b>Duration:</b> {duration}",
-        f"• <b>Time:</b> <code>{timestamp}</code>",
-    ]
-    return "\n".join(lines)
+    return (
+        "📞 <b>CDR Update</b>\n"
+        f"• <b>Account:</b> {account_label}\n"
+        f"• <b>Col 1:</b> <code>{col_0}</code>\n"
+        f"• <b>Col 2:</b> <code>{col_1}</code>\n"
+        f"• <b>Col 3:</b> <code>{col_2}</code>\n"
+        f"• <b>Col 4:</b> <code>{col_3}</code>\n"
+        f"• <b>Col 5:</b> <code>{col_4}</code>"
+    )
 
 
 def send_telegram(session: requests.Session, token: str, chat_id: str, text: str, timeout: int) -> None:
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
-    resp = session.post(url, json=payload, timeout=timeout)
+    resp = session.post(
+        url,
+        json={
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        },
+        timeout=timeout,
+    )
     if resp.status_code == 429:
-        retry_after = 5
-        try:
-            retry_after = int(resp.json().get("parameters", {}).get("retry_after", 5))
-        except Exception:
-            pass
-        logger.warning("Telegram rate limit hit; sleeping %ss", retry_after)
+        retry_after = int(resp.json().get("parameters", {}).get("retry_after", 5))
         time.sleep(retry_after)
-        resp = session.post(url, json=payload, timeout=timeout)
+        resp = session.post(
+            url,
+            json={
+                "chat_id": chat_id,
+                "text": text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=timeout,
+        )
     resp.raise_for_status()
 
 
 def main() -> None:
-    token = get_env("TELEGRAM_BOT_TOKEN", required=True)
-    chat_id = get_env("TELEGRAM_CHAT_ID", required=True)
-    cdr_url = get_env("PANEL_CDR_URL", required=True)
-    api_key = get_env("PANEL_API_KEY", default="")
-    account_label = get_env("ACCOUNT_LABEL", default="Orange-Panel")
-    poll_interval = max(5, int(get_env("POLL_INTERVAL_SECONDS", default="15")))
-    timeout = max(5, int(get_env("REQUEST_TIMEOUT_SECONDS", default="15")))
-    state_path = Path(get_env("STATE_FILE_PATH", default="/tmp/seen_cdr_ids.json"))
+    token = env("TELEGRAM_BOT_TOKEN", required=True)
+    chat_id = env("TELEGRAM_CHAT_ID", required=True)
+    login_url = env("PANEL_LOGIN_URL", required=True)
+    cdr_url = env("PANEL_CDR_URL", required=True)
+    email = env("PANEL_EMAIL", required=True)
+    password = env("PANEL_PASSWORD", required=True)
 
-    seen_ids = load_seen_ids(state_path)
+    email_field = env("LOGIN_EMAIL_FIELD", "email")
+    password_field = env("LOGIN_PASSWORD_FIELD", "password")
+    csrf_field = env("LOGIN_CSRF_FIELD", "_token")
+    table_selector = env("CDR_TABLE_SELECTOR", "table")
+    account_label = env("ACCOUNT_LABEL", email)
+    interval = max(10, int(env("POLL_INTERVAL_SECONDS", "20")))
+    timeout = max(5, int(env("REQUEST_TIMEOUT_SECONDS", "20")))
+    state_path = Path(env("STATE_FILE_PATH", "/tmp/seen_cdr.json"))
+
+    seen = load_seen(state_path)
     session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36"
+        }
+    )
 
-    logger.info("CDR monitor started (account=%s, interval=%ss, state=%s)", account_label, poll_interval, state_path)
+    logged_in = False
+    logger.info("Starting session CDR bot for %s", account_label)
 
     while RUNNING:
         try:
-            records = fetch_records(session, cdr_url, api_key, timeout)
-            sent_any = False
-
-            for rec in records:
-                rec_id = str(
-                    rec.get("id")
-                    or rec.get("uuid")
-                    or f"{rec.get('cli','')}_{rec.get('to','')}_{rec.get('time','')}"
+            if not logged_in:
+                login_panel(
+                    session,
+                    login_url,
+                    email,
+                    password,
+                    email_field,
+                    password_field,
+                    csrf_field,
+                    timeout,
                 )
-                if not rec_id or rec_id in seen_ids:
+                logged_in = True
+
+            rows = fetch_cdr_rows(session, cdr_url, table_selector, timeout)
+            # সেশন এক্সপায়ার হয়ে লগইন পেজ ফিরে এলে পরের চক্রে আবার লগইন চেষ্টা
+            if not rows:
+                logged_in = False
+
+            sent = False
+            for cells in rows:
+                row_hash = hashlib.sha256("|".join(cells).encode("utf-8")).hexdigest()[:16]
+                if row_hash in seen:
                     continue
+                send_telegram(session, token, chat_id, format_row(cells, account_label), timeout)
+                seen.add(row_hash)
+                sent = True
+                time.sleep(0.3)
 
-                send_telegram(session, token, chat_id, format_message(rec, account_label), timeout)
-                seen_ids.add(rec_id)
-                sent_any = True
-                time.sleep(0.25)
-
-            if sent_any:
-                save_seen_ids(state_path, seen_ids)
+            if sent:
+                save_seen(state_path, seen)
 
         except Exception as exc:
-            logger.error("Poll cycle failed: %s", exc)
+            logger.error("Cycle error: %s", exc)
+            logged_in = False
 
-        # Graceful sleep
         slept = 0.0
-        while RUNNING and slept < poll_interval:
-            step = min(1.0, poll_interval - slept)
+        while RUNNING and slept < interval:
+            step = min(1.0, interval - slept)
             time.sleep(step)
             slept += step
 
     session.close()
-    logger.info("CDR monitor stopped.")
 
 
 if __name__ == "__main__":
